@@ -358,13 +358,21 @@ async function seedInitialData(): Promise<void> {
   const adminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase();
   const adminPassword = process.env.SUPER_ADMIN_PASSWORD?.trim();
 
-  if (adminEmail) {
-    const existingAdmin = await queryOne('SELECT id FROM users WHERE LOWER(email) = $1', [adminEmail]);
-    if (!existingAdmin && adminPassword) {
+  if (adminEmail && adminPassword) {
+    const existingAdmin = await queryOne<{ id: number; password_hash: string }>(
+      'SELECT id, password_hash FROM users WHERE LOWER(email) = $1',
+      [adminEmail]
+    );
+    if (!existingAdmin) {
       await query(
         `INSERT INTO users (tenant_id, name, email, password_hash, role, permissions)
          VALUES (NULL, $1, $2, $3, 'super_admin', '["*"]')`,
         ['إدارة المنصة', adminEmail, hashPassword(adminPassword)]
+      );
+    } else if (!verifyPassword(adminPassword, existingAdmin.password_hash)) {
+      await query(
+        `UPDATE users SET password_hash = $1, role = 'super_admin', is_active = 1 WHERE id = $2`,
+        [hashPassword(adminPassword), existingAdmin.id]
       );
     }
   }

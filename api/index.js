@@ -341,13 +341,21 @@ async function initDatabase() {
 async function seedInitialData() {
   const adminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase();
   const adminPassword = process.env.SUPER_ADMIN_PASSWORD?.trim();
-  if (adminEmail) {
-    const existingAdmin = await queryOne("SELECT id FROM users WHERE LOWER(email) = $1", [adminEmail]);
-    if (!existingAdmin && adminPassword) {
+  if (adminEmail && adminPassword) {
+    const existingAdmin = await queryOne(
+      "SELECT id, password_hash FROM users WHERE LOWER(email) = $1",
+      [adminEmail]
+    );
+    if (!existingAdmin) {
       await query(
         `INSERT INTO users (tenant_id, name, email, password_hash, role, permissions)
          VALUES (NULL, $1, $2, $3, 'super_admin', '["*"]')`,
         ["\u0625\u062F\u0627\u0631\u0629 \u0627\u0644\u0645\u0646\u0635\u0629", adminEmail, hashPassword(adminPassword)]
+      );
+    } else if (!verifyPassword(adminPassword, existingAdmin.password_hash)) {
+      await query(
+        `UPDATE users SET password_hash = $1, role = 'super_admin', is_active = 1 WHERE id = $2`,
+        [hashPassword(adminPassword), existingAdmin.id]
       );
     }
   }
