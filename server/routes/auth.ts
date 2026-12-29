@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
-import { db, verifyPassword } from '../db.ts';
+import { query, queryOne, verifyPassword } from '../db.ts';
 import {
+  asyncHandler,
   requireAuth,
   signToken,
   SUPER_ADMIN_EMAIL,
@@ -20,149 +21,162 @@ const authLimiter = rateLimit({
   message: { error: 'تم تجاوز عدد محاولات تسجيل الدخول المسموح بها. يرجى المحاولة بعد 15 دقيقة.' },
 });
 
-router.get('/store-info/:slug', (req, res) => {
-  const tenant = db
-    .prepare('SELECT id, slug, name, logo_url, status FROM tenants WHERE slug = ?')
-    .get(req.params.slug);
-  if (!tenant) {
-    return res.status(404).json({ error: 'المتجر غير موجود' });
-  }
-  res.json(tenant);
-});
-
-router.post('/login', authLimiter, (req, res) => {
-  const { email, password, tenant_slug } = req.body || {};
-  if (!email || !password) {
-    return res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
-  }
-
-  const normalizedEmail = String(email).trim().toLowerCase();
-  const user = db
-    .prepare('SELECT * FROM users WHERE lower(email) = ?')
-    .get(normalizedEmail) as any;
-
-  if (!user || !verifyPassword(String(password), user.password_hash)) {
-    return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
-  }
-
-  if (!user.is_active) {
-    return res.status(403).json({ error: 'تم تعطيل هذا الحساب. يرجى مراجعة مدير المتجر.' });
-  }
-
-  // Super Admin requires 2FA OTP
-  if (
-    user.role === 'super_admin' &&
-    normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase()
-  ) {
-    const code = String(crypto.randomInt(100000, 999999));
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-    db.prepare('INSERT INTO otp_codes (email, code, expires_at) VALUES (?, ?, ?)').run(
-      normalizedEmail,
-      code,
-      expiresAt
+router.get(
+  '/store-info/:slug',
+  asyncHandler(async (req, res) => {
+    const tenant = await queryOne(
+      'SELECT id, slug, name, logo_url, status FROM tenants WHERE slug = $1',
+      [req.params.slug]
     );
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`[نظام محاسبي - رمز التحقق الثنائي OTP] للبريد ${normalizedEmail}: ${code}`);
+    if (!tenant) {
+      return res.status(404).json({ error: 'المتجر غير موجود' });
     }
-    return res.json({
-      requires_otp: true,
-      email: normalizedEmail,
-      dev_otp_hint: process.env.NODE_ENV !== 'production' ? code : undefined,
-      message: 'تم إرسال رمز التحقق الثنائي إلى بريدك الإلكتروني المعتمد',
-    });
-  }
+    res.json(tenant);
+  })
+);
 
-  // Store user isolation check
-  if (!user.tenant_id) {
-    return res.status(403).json({ error: 'حساب غير مرتبط بمتجر' });
-  }
+router.post(
+  '/login',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { email, password, tenant_slug } = req.body || {};
+    if (!email || !password) {
+      return res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
+    }
 
-  const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(user.tenant_id) as any;
-  if (!tenant) {
-    return res.status(404).json({ error: 'المتجر غير موجود' });
-  }
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const user = await queryOne('SELECT * FROM users WHERE LOWER(email) = $1', [normalizedEmail]);
 
-  if (tenant_slug && tenant.slug !== tenant_slug) {
-    return res.status(403).json({ error: 'هذا الحساب لا ينتمي إلى هذا المتجر' });
-  }
+    if (!user || !verifyPassword(String(password), user.password_hash)) {
+      return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+    }
 
-  if (tenant.status === 'suspended' || tenant.status === 'expired') {
-    return res.status(403).json({
-      error:
-        tenant.status === 'suspended'
-          ? 'تم إيقاف اشتراك المتجر. يرجى التواصل لتجديد الاشتراك.'
-          : 'انتهت صلاحية اشتراك المتجر.',
-    });
-  }
+    if (!user.is_active) {
+      return res.status(403).json({ error: 'تم تعطيل هذا الحساب. يرجى مراجعة مدير المتجر.' });
+    }
 
-  const authUser: AuthUser = {
-    id: user.id,
-    tenant_id: user.tenant_id,
-    tenant_slug: tenant.slug,
-    name: user.name,
-    email: user.email,
-    role: user.role,
-    permissions: JSON.parse(user.permissions || '[]'),
-  };
+    // Super Admin requires 2FA OTP
+    if (
+      user.role === 'super_admin' &&
+      normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      const code = String(crypto.randomInt(100000, 999999));
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      await query('INSERT INTO otp_codes (email, code, expires_at) VALUES ($1, $2, $3)', [
+        normalizedEmail,
+        code,
+        expiresAt,
+      ]);
+      if (process.env.NODE_ENV !== 'production') {
+        console.log(`[نظام محاسبي - رمز التحقق الثنائي OTP] للبريد ${normalizedEmail}: ${code}`);
+      }
+      return res.json({
+        requires_otp: true,
+        email: normalizedEmail,
+        dev_otp_hint: process.env.NODE_ENV !== 'production' ? code : undefined,
+        message: 'تم إرسال رمز التحقق الثنائي إلى بريدك الإلكتروني المعتمد',
+      });
+    }
 
-  const token = signToken(authUser);
-  res.json({ token, user: authUser, tenant });
-});
+    if (!user.tenant_id) {
+      return res.status(403).json({ error: 'حساب غير مرتبط بمتجر' });
+    }
 
-router.post('/verify-otp', authLimiter, (req, res) => {
-  const { email, code } = req.body || {};
-  const normalizedEmail = String(email || '').trim().toLowerCase();
-  if (normalizedEmail !== SUPER_ADMIN_EMAIL.toLowerCase()) {
-    return res.status(403).json({ error: 'غير مصرح' });
-  }
+    const tenant = await queryOne('SELECT * FROM tenants WHERE id = $1', [user.tenant_id]);
+    if (!tenant) {
+      return res.status(404).json({ error: 'المتجر غير موجود' });
+    }
 
-  const otp = db
-    .prepare(
+    if (tenant_slug && tenant.slug !== tenant_slug) {
+      return res.status(403).json({ error: 'هذا الحساب لا ينتمي إلى هذا المتجر' });
+    }
+
+    if (tenant.status === 'suspended' || tenant.status === 'expired') {
+      return res.status(403).json({
+        error:
+          tenant.status === 'suspended'
+            ? 'تم إيقاف اشتراك المتجر. يرجى التواصل لتجديد الاشتراك.'
+            : 'انتهت صلاحية اشتراك المتجر.',
+      });
+    }
+
+    const authUser: AuthUser = {
+      id: user.id,
+      tenant_id: user.tenant_id,
+      tenant_slug: tenant.slug,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      permissions: JSON.parse(user.permissions || '[]'),
+    };
+
+    const token = signToken(authUser);
+    res.json({ token, user: authUser, tenant });
+  })
+);
+
+router.post(
+  '/verify-otp',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { email, code } = req.body || {};
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    if (normalizedEmail !== SUPER_ADMIN_EMAIL.toLowerCase()) {
+      return res.status(403).json({ error: 'غير مصرح' });
+    }
+
+    const otp = await queryOne(
       `SELECT * FROM otp_codes
-       WHERE email = ? AND code = ? AND used = 0
-       ORDER BY id DESC LIMIT 1`
-    )
-    .get(normalizedEmail, String(code || '').trim()) as any;
+       WHERE email = $1 AND code = $2 AND used = 0
+       ORDER BY id DESC LIMIT 1`,
+      [normalizedEmail, String(code || '').trim()]
+    );
 
-  if (!otp || otp.expires_at < new Date().toISOString()) {
-    return res.status(401).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
-  }
+    if (!otp || otp.expires_at < new Date().toISOString()) {
+      return res.status(401).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
+    }
 
-  const user = db
-    .prepare('SELECT * FROM users WHERE lower(email) = ? AND is_active = 1')
-    .get(normalizedEmail) as any;
+    const user = await queryOne('SELECT * FROM users WHERE LOWER(email) = $1 AND is_active = 1', [
+      normalizedEmail,
+    ]);
 
-  if (!user) {
-    return res.status(401).json({ error: 'الحساب غير موجود أو معطل' });
-  }
+    if (!user) {
+      return res.status(401).json({ error: 'الحساب غير موجود أو معطل' });
+    }
 
-  db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(otp.id);
+    await query('UPDATE otp_codes SET used = 1 WHERE id = $1', [otp.id]);
 
-  const authUser: AuthUser = {
-    id: user.id,
-    tenant_id: null,
-    tenant_slug: null,
-    name: user.name,
-    email: user.email,
-    role: 'super_admin',
-    permissions: ['*'],
-  };
+    const authUser: AuthUser = {
+      id: user.id,
+      tenant_id: null,
+      tenant_slug: null,
+      name: user.name,
+      email: user.email,
+      role: 'super_admin',
+      permissions: ['*'],
+    };
 
-  const token = signToken(authUser);
-  db.prepare(
-    'INSERT INTO audit_logs (tenant_id, actor_email, action, details) VALUES (NULL, ?, ?, ?)'
-  ).run(normalizedEmail, 'تسجيل دخول إداري', 'تم التحقق الثنائي بنجاح');
+    const token = signToken(authUser);
+    await query(
+      'INSERT INTO audit_logs (tenant_id, actor_email, action, details) VALUES (NULL, $1, $2, $3)',
+      [normalizedEmail, 'تسجيل دخول إداري', 'تم التحقق الثنائي بنجاح']
+    );
 
-  res.json({ token, user: authUser });
-});
+    res.json({ token, user: authUser });
+  })
+);
 
-router.get('/me', requireAuth, (req: AuthedRequest, res) => {
-  const user = req.user!;
-  let tenant = null;
-  if (user.tenant_id) {
-    tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(user.tenant_id);
-  }
-  res.json({ user, tenant });
-});
+router.get(
+  '/me',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    let tenant = null;
+    if (user.tenant_id) {
+      tenant = await queryOne('SELECT * FROM tenants WHERE id = $1', [user.tenant_id]);
+    }
+    res.json({ user, tenant });
+  })
+);
 
 export default router;

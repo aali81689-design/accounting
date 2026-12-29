@@ -5,7 +5,7 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import path from 'node:path';
 import fs from 'node:fs';
-import { initDatabase, uploadsDir } from './db.ts';
+import { initDatabase } from './db.ts';
 import authRoutes from './routes/auth.ts';
 import adminRoutes from './routes/admin.ts';
 import storeRoutes from './routes/store.ts';
@@ -14,8 +14,6 @@ import inventoryRoutes from './routes/inventory.ts';
 import installmentsRoutes from './routes/installments.ts';
 import hrRoutes from './routes/hr.ts';
 import publicRoutes from './routes/public.ts';
-
-initDatabase();
 
 const app = express();
 app.set('trust proxy', 1);
@@ -48,7 +46,6 @@ const allowedOrigins = [
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow same-origin requests (no Origin header) or local dev when CORS_ORIGIN is not set
       if (!origin) return callback(null, true);
       if (allowedOrigins.length === 0 && process.env.NODE_ENV !== 'production') {
         return callback(null, true);
@@ -72,19 +69,6 @@ const apiLimiter = rateLimit({
   message: { error: 'تم إرسال طلبات كثيرة جداً، يرجى المحاولة بعد قليل' },
 });
 app.use('/api', apiLimiter);
-
-// Safe static serving for uploaded product images
-app.use(
-  '/uploads',
-  express.static(uploadsDir, {
-    dotfiles: 'deny',
-    index: false,
-    maxAge: '1d',
-    setHeaders: (res) => {
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-    },
-  })
-);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
@@ -117,7 +101,15 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
-const PORT = Number(process.env.PORT || 3001);
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`نظام محاسبي API running on port ${PORT}`);
-});
+const PORT = Number(process.env.PORT || 7860);
+
+initDatabase()
+  .then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`نظام محاسبي API running on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('[FATAL] Failed to initialize PostgreSQL database:', err);
+    process.exit(1);
+  });
