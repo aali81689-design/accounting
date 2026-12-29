@@ -38,6 +38,10 @@ app.use(
 const allowedOrigins = [
   process.env.CORS_ORIGIN,
   process.env.PUBLIC_STOREFRONT_ORIGIN,
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
+  process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : undefined,
 ]
   .flatMap((v) => (v ? v.split(',') : []))
   .map((s) => s.trim())
@@ -79,15 +83,17 @@ app.use('/api/installments', installmentsRoutes);
 app.use('/api/hr', hrRoutes);
 app.use('/api/public', publicRoutes);
 
-const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir, { dotfiles: 'deny' }));
-  app.get('*', (req, res) => {
-    if (req.path.startsWith('/api/')) {
-      return res.status(404).json({ error: 'المسار غير موجود' });
-    }
-    res.sendFile(path.join(distDir, 'index.html'));
-  });
+if (!process.env.VERCEL) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir, { dotfiles: 'deny' }));
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ error: 'المسار غير موجود' });
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
 }
 
 // Global error handler — never leak stack traces or internal details in production
@@ -101,15 +107,29 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
-const PORT = Number(process.env.PORT || 7860);
-
-initDatabase()
-  .then(() => {
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`نظام محاسبي API running on port ${PORT}`);
+let dbInitPromise: Promise<void> | null = null;
+export function ensureDbReady(): Promise<void> {
+  if (!dbInitPromise) {
+    dbInitPromise = initDatabase().catch((err) => {
+      dbInitPromise = null;
+      throw err;
     });
-  })
-  .catch((err) => {
-    console.error('[FATAL] Failed to initialize PostgreSQL database:', err);
-    process.exit(1);
-  });
+  }
+  return dbInitPromise;
+}
+
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT || 3001);
+  ensureDbReady()
+    .then(() => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`نظام محاسبي API running on port ${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('[FATAL] Failed to initialize PostgreSQL database:', err);
+      process.exit(1);
+    });
+}
+
+export default app;
