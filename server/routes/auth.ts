@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { db, verifyPassword } from '../db.ts';
 import {
   requireAuth,
@@ -11,6 +12,14 @@ import {
 
 const router = Router();
 
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 12,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'تم تجاوز عدد محاولات تسجيل الدخول المسموح بها. يرجى المحاولة بعد 15 دقيقة.' },
+});
+
 router.get('/store-info/:slug', (req, res) => {
   const tenant = db
     .prepare('SELECT id, slug, name, logo_url, status FROM tenants WHERE slug = ?')
@@ -21,7 +30,7 @@ router.get('/store-info/:slug', (req, res) => {
   res.json(tenant);
 });
 
-router.post('/login', (req, res) => {
+router.post('/login', authLimiter, (req, res) => {
   const { email, password, tenant_slug } = req.body || {};
   if (!email || !password) {
     return res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
@@ -52,7 +61,9 @@ router.post('/login', (req, res) => {
       code,
       expiresAt
     );
-    console.log(`[نظام محاسبي - رمز التحقق الثنائي OTP] للبريد ${normalizedEmail}: ${code}`);
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`[نظام محاسبي - رمز التحقق الثنائي OTP] للبريد ${normalizedEmail}: ${code}`);
+    }
     return res.json({
       requires_otp: true,
       email: normalizedEmail,
@@ -98,7 +109,7 @@ router.post('/login', (req, res) => {
   res.json({ token, user: authUser, tenant });
 });
 
-router.post('/verify-otp', (req, res) => {
+router.post('/verify-otp', authLimiter, (req, res) => {
   const { email, code } = req.body || {};
   const normalizedEmail = String(email || '').trim().toLowerCase();
   if (normalizedEmail !== SUPER_ADMIN_EMAIL.toLowerCase()) {
@@ -117,11 +128,15 @@ router.post('/verify-otp', (req, res) => {
     return res.status(401).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
   }
 
-  db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(otp.id);
-
   const user = db
-    .prepare('SELECT * FROM users WHERE lower(email) = ?')
+    .prepare('SELECT * FROM users WHERE lower(email) = ? AND is_active = 1')
     .get(normalizedEmail) as any;
+
+  if (!user) {
+    return res.status(401).json({ error: 'الحساب غير موجود أو معطل' });
+  }
+
+  db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(otp.id);
 
   const authUser: AuthUser = {
     id: user.id,

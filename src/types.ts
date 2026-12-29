@@ -38,6 +38,8 @@ export interface Product {
   quantity: number;
   min_stock: number;
   reorder_qty: number;
+  image_url?: string;
+  is_public?: number;
   last_sold_at?: string | null;
   is_low_stock?: boolean;
   is_stagnant?: boolean;

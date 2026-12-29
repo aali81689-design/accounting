@@ -11,6 +11,8 @@ import {
   RefreshCcw,
   X,
   Printer,
+  Upload,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatIQD } from '../lib/format';
@@ -40,7 +42,10 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({ user }) => {
     quantity: 0,
     min_stock: 5,
     reorder_qty: 15,
+    image_url: '',
+    is_public: true,
   });
+  const [uploadingImage, setUploadingImage] = useState(false);
   const [error, setError] = useState('');
 
   const load = () => {
@@ -66,6 +71,8 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({ user }) => {
       quantity: 0,
       min_stock: 5,
       reorder_qty: 15,
+      image_url: '',
+      is_public: true,
     });
     setFormTab('basic');
     setModalOpen(true);
@@ -84,9 +91,39 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({ user }) => {
       quantity: p.quantity,
       min_stock: p.min_stock,
       reorder_qty: p.reorder_qty,
+      image_url: p.image_url || '',
+      is_public: p.is_public !== 0,
     });
     setFormTab('basic');
     setModalOpen(true);
+  };
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setError('حجم الصورة يجب أن لا يتجاوز 2 ميجابايت');
+      return;
+    }
+    setError('');
+    setUploadingImage(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('تعذر قراءة ملف الصورة'));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiFetch<{ image_url: string }>('/api/inventory/upload-image', {
+        method: 'POST',
+        body: JSON.stringify({ image_base64: dataUrl }),
+      });
+      setForm((f) => ({ ...f, image_url: res.image_url }));
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setUploadingImage(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -242,7 +279,22 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({ user }) => {
               {filtered.map((p) => (
                 <tr key={p.id} className="hover:bg-gray-50/70 dark:hover:bg-gray-800/40">
                   <td className="tabular-nums px-4 py-3 font-mono text-gray-500">{p.barcode}</td>
-                  <td className="px-4 py-3 font-semibold text-gray-900 dark:text-gray-100">{p.name}</td>
+                  <td className="px-4 py-3 font-semibold text-gray-900 dark:text-gray-100">
+                    <div className="flex items-center gap-2.5">
+                      {p.image_url ? (
+                        <img
+                          src={p.image_url}
+                          alt={p.name}
+                          className="h-9 w-9 shrink-0 rounded-lg border border-gray-200 object-cover dark:border-gray-700"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-dashed border-gray-200 bg-gray-50 text-gray-400 dark:border-gray-700 dark:bg-gray-800">
+                          <ImageIcon className="h-4 w-4" />
+                        </div>
+                      )}
+                      <span>{p.name}</span>
+                    </div>
+                  </td>
                   <td className="px-4 py-3 text-gray-500">{p.category}</td>
                   <td className="tabular-nums px-4 py-3">{formatIQD(p.buy_price)}</td>
                   <td className="tabular-nums px-4 py-3 font-semibold text-brand-700 dark:text-brand-400">
@@ -489,6 +541,53 @@ export const InventoryPage: React.FC<InventoryPageProps> = ({ user }) => {
                       onChange={(e) => setForm({ ...form, unit: e.target.value })}
                       className="w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-700 dark:bg-gray-800"
                     />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block font-medium">صورة المادة (للعرض في موقع المتجر)</label>
+                    <div className="flex items-center gap-3">
+                      {form.image_url ? (
+                        <img
+                          src={form.image_url}
+                          alt="معاينة"
+                          className="h-14 w-14 rounded-xl border border-gray-200 object-cover dark:border-gray-700"
+                        />
+                      ) : (
+                        <div className="flex h-14 w-14 items-center justify-center rounded-xl border border-dashed border-gray-300 bg-gray-50 text-gray-400 dark:border-gray-700 dark:bg-gray-800">
+                          <ImageIcon className="h-5 w-5" />
+                        </div>
+                      )}
+                      <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-gray-300 bg-gray-50 px-3 py-3 text-gray-600 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
+                        <Upload className="h-4 w-4" />
+                        <span>{uploadingImage ? 'جاري رفع الصورة...' : 'اختر صورة (PNG / JPG / WEBP)'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          disabled={uploadingImage}
+                          onChange={handleImageUpload}
+                        />
+                      </label>
+                      {form.image_url && (
+                        <button
+                          type="button"
+                          onClick={() => setForm({ ...form, image_url: '' })}
+                          className="rounded-lg border border-red-200 px-2.5 py-2 text-red-600 hover:bg-red-50"
+                        >
+                          حذف
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-gray-700 dark:text-gray-300">
+                      <input
+                        type="checkbox"
+                        checked={form.is_public}
+                        onChange={(e) => setForm({ ...form, is_public: e.target.checked })}
+                        className="h-4 w-4 rounded border-gray-300 text-brand-600"
+                      />
+                      <span>نشر المادة في موقع العرض العام للمواطنين</span>
+                    </label>
                   </div>
                 </div>
               ) : (

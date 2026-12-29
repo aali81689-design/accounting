@@ -2,8 +2,21 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { db } from './db.ts';
 
-const TOKEN_SECRET = process.env.MUHASABI_SECRET || 'muhasabi-iq-cloud-secret-2026-secure-key';
-export const SUPER_ADMIN_EMAIL = 'aali81689@gmail.com';
+const rawSecret = process.env.MUHASABI_SECRET?.trim();
+if (!rawSecret || rawSecret.length < 32) {
+  throw new Error(
+    '[SECURITY FATAL] متغير البيئة MUHASABI_SECRET غير مضبوط أو قصير جداً (يجب أن يكون 32 حرفاً على الأقل).'
+  );
+}
+const TOKEN_SECRET: string = rawSecret;
+
+const rawSuperAdminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase();
+if (!rawSuperAdminEmail) {
+  throw new Error(
+    '[SECURITY FATAL] متغير البيئة SUPER_ADMIN_EMAIL غير مضبوط. يرجى إضافته في ملف .env أو إعدادات الاستضافة.'
+  );
+}
+export const SUPER_ADMIN_EMAIL: string = rawSuperAdminEmail;
 
 export interface AuthUser {
   id: number;
@@ -30,10 +43,16 @@ export function signToken(payload: AuthUser): string {
 
 export function verifyToken(token: string): AuthUser | null {
   try {
-    const [data, sig] = token.split('.');
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [data, sig] = parts;
     if (!data || !sig) return null;
     const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
-    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
     const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
     if (!parsed.exp || Date.now() > parsed.exp) return null;
     return parsed as AuthUser;
@@ -49,7 +68,35 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   if (!user) {
     return res.status(401).json({ error: 'غير مصرح بالدخول، يرجى تسجيل الدخول مجدداً' });
   }
-  req.user = user;
+
+  // Verify user still exists and is active in DB
+  const dbUser = db
+    .prepare('SELECT id, tenant_id, name, email, role, permissions, is_active FROM users WHERE id = ?')
+    .get(user.id) as
+    | {
+        id: number;
+        tenant_id: number | null;
+        name: string;
+        email: string;
+        role: 'super_admin' | 'manager' | 'employee';
+        permissions: string;
+        is_active: number;
+      }
+    | undefined;
+
+  if (!dbUser || !dbUser.is_active) {
+    return res.status(401).json({ error: 'تم تعطيل الحساب أو انتهت الجلسة، يرجى تسجيل الدخول مجدداً' });
+  }
+
+  req.user = {
+    id: dbUser.id,
+    tenant_id: dbUser.tenant_id,
+    tenant_slug: user.tenant_slug ?? null,
+    name: dbUser.name,
+    email: dbUser.email,
+    role: dbUser.role,
+    permissions: JSON.parse(dbUser.permissions || '[]'),
+  };
   next();
 }
 

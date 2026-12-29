@@ -3,9 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const dataDir = path.resolve(process.cwd(), 'data');
+const dataDir = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
+}
+
+export const uploadsDir = path.join(dataDir, 'uploads');
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
 export const db = new DatabaseSync(path.join(dataDir, 'muhasabi.db'));
@@ -99,6 +106,8 @@ export function initDatabase() {
       quantity INTEGER NOT NULL DEFAULT 0,
       min_stock INTEGER NOT NULL DEFAULT 5,
       reorder_qty INTEGER NOT NULL DEFAULT 20,
+      image_url TEXT DEFAULT '',
+      is_public INTEGER NOT NULL DEFAULT 1,
       last_sold_at TEXT,
       created_at TEXT DEFAULT (datetime('now')),
       UNIQUE(tenant_id, barcode)
@@ -202,6 +211,7 @@ export function initDatabase() {
       phone TEXT DEFAULT '',
       position TEXT DEFAULT 'موظف مبيعات',
       base_salary REAL NOT NULL DEFAULT 0,
+      absence_deduction REAL NOT NULL DEFAULT 0,
       hire_date TEXT DEFAULT (date('now')),
       status TEXT NOT NULL DEFAULT 'active'
     );
@@ -212,8 +222,41 @@ export function initDatabase() {
       employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
       date TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'present',
+      deduction_amount REAL NOT NULL DEFAULT 0,
+      salary_payment_id INTEGER,
       notes TEXT DEFAULT '',
       created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS employee_deductions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+      amount REAL NOT NULL,
+      reason TEXT DEFAULT '',
+      date TEXT NOT NULL DEFAULT (date('now')),
+      salary_payment_id INTEGER,
+      created_by TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS salary_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+      period_month TEXT NOT NULL,
+      base_salary REAL NOT NULL DEFAULT 0,
+      absence_days INTEGER NOT NULL DEFAULT 0,
+      absence_deduction_total REAL NOT NULL DEFAULT 0,
+      manual_deduction_total REAL NOT NULL DEFAULT 0,
+      net_salary REAL NOT NULL DEFAULT 0,
+      voucher_no TEXT NOT NULL,
+      notes TEXT DEFAULT '',
+      print_count INTEGER NOT NULL DEFAULT 1,
+      is_locked INTEGER NOT NULL DEFAULT 1,
+      issued_by TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(tenant_id, employee_id, period_month)
     );
 
     CREATE TABLE IF NOT EXISTS expenses (
@@ -225,6 +268,7 @@ export function initDatabase() {
       amount REAL NOT NULL DEFAULT 0,
       receipt_image TEXT DEFAULT '',
       notes TEXT DEFAULT '',
+      is_locked INTEGER NOT NULL DEFAULT 0,
       created_by TEXT DEFAULT '',
       created_at TEXT DEFAULT (datetime('now'))
     );
@@ -263,6 +307,12 @@ export function initDatabase() {
     db.exec(`ALTER TABLE products ADD COLUMN installment_price REAL NOT NULL DEFAULT 0;`);
     db.exec(`UPDATE products SET installment_price = ROUND(sell_price * 1.12) WHERE installment_price = 0;`);
   }
+  if (!cols.some((c) => c.name === 'image_url')) {
+    db.exec(`ALTER TABLE products ADD COLUMN image_url TEXT DEFAULT '';`);
+  }
+  if (!cols.some((c) => c.name === 'is_public')) {
+    db.exec(`ALTER TABLE products ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1;`);
+  }
 
   const saleCols = db.prepare(`PRAGMA table_info(sales)`).all() as { name: string }[];
   if (!saleCols.some((c) => c.name === 'buyer_name')) {
@@ -275,20 +325,41 @@ export function initDatabase() {
   if (!expCols.some((c) => c.name === 'voucher_no')) {
     db.exec(`ALTER TABLE expenses ADD COLUMN voucher_no TEXT DEFAULT '';`);
   }
+  if (!expCols.some((c) => c.name === 'is_locked')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0;`);
+  }
+
+  const empCols = db.prepare(`PRAGMA table_info(employees)`).all() as { name: string }[];
+  if (!empCols.some((c) => c.name === 'absence_deduction')) {
+    db.exec(`ALTER TABLE employees ADD COLUMN absence_deduction REAL NOT NULL DEFAULT 0;`);
+  }
+
+  const attCols = db.prepare(`PRAGMA table_info(attendance)`).all() as { name: string }[];
+  if (!attCols.some((c) => c.name === 'deduction_amount')) {
+    db.exec(`ALTER TABLE attendance ADD COLUMN deduction_amount REAL NOT NULL DEFAULT 0;`);
+  }
+  if (!attCols.some((c) => c.name === 'salary_payment_id')) {
+    db.exec(`ALTER TABLE attendance ADD COLUMN salary_payment_id INTEGER;`);
+  }
 
   seedInitialData();
 }
 
 function seedInitialData() {
-  const existingAdmin = db
-    .prepare('SELECT id FROM users WHERE email = ?')
-    .get('aali81689@gmail.com');
+  const adminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase();
+  const adminPassword = process.env.SUPER_ADMIN_PASSWORD?.trim();
 
-  if (!existingAdmin) {
-    db.prepare(
-      `INSERT INTO users (tenant_id, name, email, password_hash, role, permissions)
-       VALUES (NULL, ?, ?, ?, 'super_admin', '["*"]')`
-    ).run('إدارة المنصة', 'aali81689@gmail.com', hashPassword('AAt95@amer'));
+  if (adminEmail) {
+    const existingAdmin = db
+      .prepare('SELECT id FROM users WHERE lower(email) = ?')
+      .get(adminEmail);
+
+    if (!existingAdmin && adminPassword) {
+      db.prepare(
+        `INSERT INTO users (tenant_id, name, email, password_hash, role, permissions)
+         VALUES (NULL, ?, ?, ?, 'super_admin', '["*"]')`
+      ).run('إدارة المنصة', adminEmail, hashPassword(adminPassword));
+    }
   }
 
   const planCount = db.prepare('SELECT COUNT(*) as cnt FROM plans').get() as { cnt: number };
@@ -299,6 +370,8 @@ function seedInitialData() {
        ('باقة المؤسسات', 95, 100, 200000, 'باقة موسعة للفروع المتعددة والأرشفة السحابية المتقدمة')`
     ).run();
   }
+
+  if (process.env.SEED_DEMO_DATA !== 'true') return;
 
   const tenantCount = db.prepare('SELECT COUNT(*) as cnt FROM tenants').get() as { cnt: number };
   if (tenantCount.cnt > 0) return;
@@ -507,7 +580,7 @@ function seedInitialData() {
 
   db.prepare(
     `INSERT INTO audit_logs (tenant_id, actor_email, action, details)
-     VALUES (?, 'aali81689@gmail.com', 'تفعيل متجر', 'تفعيل اشتراك الصافي مول - الباقة الاحترافية'),
-            (?, 'aali81689@gmail.com', 'تفعيل متجر', 'تفعيل اشتراك الربيعي مول - الباقة الاحترافية')`
-  ).run(t1, t2);
+     VALUES (?, ?, 'تفعيل متجر', 'تفعيل اشتراك الصافي مول - الباقة الاحترافية'),
+            (?, ?, 'تفعيل متجر', 'تفعيل اشتراك الربيعي مول - الباقة الاحترافية')`
+  ).run(t1, adminEmail || 'system', t2, adminEmail || 'system');
 }
